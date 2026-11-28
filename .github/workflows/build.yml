@@ -1,10 +1,29 @@
 
-name: Build IBE2MIDI
+name: Universal Go Builder
 
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
+    inputs:
+      filename:
+        description: 'Output filename (without extension)'
+        required: true
+        default: 'app'
+      os:
+        description: 'Target operating system'
+        type: choice
+        options:
+          - windows
+          - linux
+          - darwin
+        default: windows
+      arch:
+        description: 'CPU architecture'
+        type: choice
+        options:
+          - amd64
+          - arm64
+          - '386'
+        default: amd64
 
 permissions:
   contents: read
@@ -13,30 +32,56 @@ jobs:
   build:
     runs-on: ubuntu-latest
 
+    defaults:
+      run:
+        working-directory: src
+
     steps:
-      - name: Checkout code
+      - name: Checkout source
         uses: actions/checkout@v4
 
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.25.x'
+          go-version: stable
           cache: false
 
-      - name: Install dependencies
+      - name: Initialize Go module
+        run: |
+          if [ ! -f go.mod ]; then
+            go mod init universal-builder
+          fi
+
+      - name: Resolve dependencies
         run: go mod tidy
 
-      - name: Build Windows EXE
+      - name: Build application
         env:
-          GOOS: windows
-          GOARCH: amd64
+          GOOS: ${{ inputs.os }}
+          GOARCH: ${{ inputs.arch }}
           CGO_ENABLED: 0
+          APP_NAME: ${{ inputs.filename }}
         run: |
-          go build -trimpath -ldflags="-s -w" -o ibe2midi.exe .
+          mkdir -p ../dist
 
-      - name: Upload EXE
+          if [[ ! "$APP_NAME" =~ ^[a-zA-Z0-9_-]+$ ]]; then
+            echo "Invalid output filename"
+            exit 1
+          fi
+
+          EXT=""
+          if [ "$GOOS" = "windows" ]; then
+            EXT=".exe"
+          fi
+
+          go build \
+            -trimpath \
+            -ldflags="-s -w" \
+            -o "../dist/${APP_NAME}${EXT}" .
+
+      - name: Upload executable
         uses: actions/upload-artifact@v4
         with:
-          name: ibe2midi-windows
-          path: ibe2midi.exe
+          name: ${{ inputs.filename }}-${{ inputs.os }}-${{ inputs.arch }}
+          path: dist/
           retention-days: 30
