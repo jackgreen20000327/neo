@@ -1,0 +1,453 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gdamore/tcell/v2"
+	"github.com/rivo/tview"
+)
+
+const contextLines = 3
+const maxResults = 2000
+
+type line struct {
+	number int
+	text   string
+	hit    bool
+}
+type result struct {
+	path     string
+	lines    []line
+	at, hits int
+	nameOnly bool
+}
+type report struct {
+	results              []result
+	files, hits, skipped int
+	limited              bool
+}
+
+// Escape terminal control characters and tview markup before displaying files.
+func safe(s string) string {
+	return tview.Escape(strings.Map(func(r rune) rune {
+		if r == '\t' {
+			return r
+		}
+		if r < 32 || (r >= 127 && r <= 159) {
+			return '�'
+		}
+		return r
+	}, s))
+}
+func highlight(s string, re *regexp.Regexp, base string) string {
+	var b strings.Builder
+	last := 0
+	for _, p := range re.FindAllStringIndex(s, -1) {
+		b.WriteString(safe(s[last:p[0]]))
+		b.WriteString("[black:yellow:b]")
+		b.WriteString(safe(s[p[0]:p[1]]))
+		b.WriteString(base)
+		last = p[1]
+	}
+	b.WriteString(safe(s[last:]))
+	return b.String()
+}
+
+// Scan a file incrementally, keeping only the preceding three lines and
+// the current matching block. Adjacent or overlapping blocks are merged.
+func scan(ctx context.Context, path, rel string, re *regexp.Regexp, emit func(result) bool) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	reader := bufio.NewReaderSize(f, 8192)
+	sample, err := reader.Peek(8192)
+	if err != nil && err != io.EOF && err != bufio.ErrBufferFull {
+		return err
+	}
+	if bytes.IndexByte(sample, 0) >= 0 {
+		return nil
+	}
+	scanner := bufio.NewScanner(reader)
+	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	var before []line
+	var block result
+	end := 0
+	found := false
+	n := 0
+	flush := func() bool {
+		if block.at == 0 {
+			return true
+		}
+		ok := emit(block)
+		block = result{}
+		return ok
+	}
+	for scanner.Scan() {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		n++
+		s := scanner.Text()
+		if strings.IndexByte(s, 0) >= 0 {
+			return nil
+		}
+		hit := re.MatchString(s)
+		l := line{n, s, hit}
+		if block.at != 0 && n > end+contextLines+1 {
+			if !flush() {
+				return context.Canceled
+			}
+		}
+		if hit {
+			found = true
+			if block.at == 0 {
+				block = result{path: rel, at: n}
+			}
+			last := 0
+			if len(block.lines) > 0 {
+				last = block.lines[len(block.lines)-1].number
+			}
+			for _, prev := range before {
+				if prev.number > last {
+					block.lines = append(block.lines, prev)
+				}
+			}
+			block.hits += len(re.FindAllStringIndex(s, -1))
+			end = n + contextLines
+		}
+		if block.at != 0 && n <= end {
+			block.lines = append(block.lines, l)
+		}
+		// Bound very large contiguous matching blocks.
+		if len(block.lines) >= 200 {
+			if !flush() {
+				return context.Canceled
+			}
+			end = 0
+		}
+		before = append(before, l)
+		if len(before) > contextLines {
+			before = before[1:]
+		}
+	}
+	if !flush() {
+		return context.Canceled
+	}
+	if !found && re.MatchString(filepath.Base(rel)) {
+		emit(result{path: rel, at: 1, nameOnly: true, hits: 1})
+	}
+	return scanner.Err()
+}
+
+func search(ctx context.Context, root string, re *regexp.Regexp, publish func(report)) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	jobs := make(chan string, 32)
+	output := make(chan result, 32)
+	errors := make(chan struct{}, 32)
+	var wg sync.WaitGroup
+	worker := func() {
+		defer wg.Done()
+		for p := range jobs {
+			rel, err := filepath.Rel(root, p)
+			if err != nil {
+				rel = p
+			}
+			err = scan(ctx, p, rel, re, func(r result) bool {
+				select {
+				case output <- r:
+					return true
+				case <-ctx.Done():
+					return false
+				}
+			})
+			if err != nil && ctx.Err() == nil {
+				select {
+				case errors <- struct{}{}:
+				case <-ctx.Done():
+				}
+			}
+		}
+	}
+	for i := 0; i < min(runtime.NumCPU(), 8); i++ {
+		wg.Add(1)
+		go worker()
+	}
+	go func() {
+		defer close(jobs)
+		_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if err != nil {
+				select {
+				case errors <- struct{}{}:
+				case <-ctx.Done():
+				}
+				return nil
+			}
+			if d.IsDir() {
+				if p != root && d.Name() == ".git" {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if !d.Type().IsRegular() {
+				return nil
+			}
+			select {
+			case jobs <- p:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		})
+	}()
+	go func() { wg.Wait(); close(output); close(errors) }()
+	r := report{}
+	seen := map[string]bool{}
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	dirty := false
+	send := func() {
+		snapshot := r
+		snapshot.results = append([]result(nil), r.results...)
+		publish(snapshot)
+		dirty = false
+	}
+	for output != nil || errors != nil {
+		select {
+		case item, ok := <-output:
+			if !ok {
+				output = nil
+				continue
+			}
+			if len(r.results) >= maxResults {
+				r.limited = true
+				cancel()
+				continue
+			}
+			r.results = append(r.results, item)
+			r.hits += item.hits
+			if !seen[item.path] {
+				seen[item.path] = true
+				r.files++
+			}
+			dirty = true
+		case _, ok := <-errors:
+			if !ok {
+				errors = nil
+			} else {
+				r.skipped++
+				dirty = true
+			}
+		case <-ticker.C:
+			if dirty {
+				send()
+			}
+		}
+	}
+	send()
+}
+
+func openFile(path string, at int) error {
+	// Use a desktop opener; no shell interpretation of file names.
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "windows":
+		cmd = exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", path)
+	case "darwin":
+		cmd = exec.Command("open", path)
+	default:
+		cmd = exec.Command("xdg-open", path)
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
+}
+
+func main() {
+	root := "."
+	if len(os.Args) > 2 {
+		fmt.Fprintln(os.Stderr, "Usage: seek [directory]")
+		return
+	}
+	if len(os.Args) == 2 {
+		root = os.Args[1]
+	}
+	var err error
+	root, err = filepath.Abs(root)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return
+	}
+	info, err := os.Stat(root)
+	if err != nil || !info.IsDir() {
+		fmt.Fprintln(os.Stderr, "Invalid directory:", root)
+		return
+	}
+	app := tview.NewApplication().EnableMouse(true)
+	input := tview.NewInputField().SetLabel("Search: ").SetFieldWidth(0).SetFieldBackgroundColor(tcell.ColorDefault).SetFieldTextColor(tcell.ColorWhite)
+	status := tview.NewTextView().SetText("Type to search files and contents.")
+	view := tview.NewTextView().SetDynamicColors(true).SetRegions(true).SetScrollable(true).SetWrap(true).SetWordWrap(false)
+	header := tview.NewTextView().SetText("seek  |  " + root)
+	footer := tview.NewTextView().SetText("Tab: results/search  ↑↓: select  Enter: open  Esc: quit")
+	layout := tview.NewFlex().SetDirection(tview.FlexRow).AddItem(header, 1, 0, false).AddItem(input, 1, 0, true).AddItem(status, 1, 0, false).AddItem(view, 0, 1, false).AddItem(footer, 1, 0, false)
+	var cancel context.CancelFunc = func() {}
+	var generation int
+	var current []result
+	selected := 0
+	var timer *time.Timer
+	done := make(chan struct{})
+	defer close(done)
+	defer func() {
+		cancel()
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	selectResult := func(i int) {
+		if len(current) == 0 {
+			return
+		}
+		selected = max(0, min(i, len(current)-1))
+		id := fmt.Sprint(selected)
+		view.Highlight(id).ScrollToHighlight()
+	}
+	render := func(r report, re *regexp.Regexp) {
+		current = r.results
+		var b strings.Builder
+		for i, item := range current {
+			fmt.Fprintf(&b, "[\"%d\"][lightskyblue::b]%s:%d[-:-:-][\"\"]\n", i, highlight(item.path, re, "[lightskyblue::b]"), item.at)
+			if item.nameOnly {
+				b.WriteString("[gray]  Filename match[-]\n")
+			}
+			for _, l := range item.lines {
+				marker := " "
+				if l.hit {
+					marker = ">"
+				}
+				fmt.Fprintf(&b, "[gray]%s %5d[-]  %s\n", marker, l.number, highlight(l.text, re, "[-:-:-]"))
+			}
+			b.WriteString("\n")
+		}
+		view.SetText(b.String())
+		if len(current) > 0 {
+			selected = min(selected, len(current)-1)
+			view.Highlight(fmt.Sprint(selected))
+		}
+		suffix := ""
+		if r.limited {
+			suffix = " | result limit reached"
+		}
+		status.SetText(fmt.Sprintf("%d matches in %d files | %d read errors%s", r.hits, r.files, r.skipped, suffix))
+	}
+	input.SetChangedFunc(func(q string) {
+		cancel()
+		if timer != nil {
+			timer.Stop()
+		}
+		generation++
+		g := generation
+		current = nil
+		selected = 0
+		view.Clear().ScrollToBeginning()
+		view.Highlight()
+		if strings.TrimSpace(q) == "" {
+			status.SetText("Type to search files and contents.")
+			return
+		}
+		re := regexp.MustCompile("(?i)" + regexp.QuoteMeta(q))
+		ctx, c := context.WithCancel(context.Background())
+		cancel = c
+		status.SetText("Searching…")
+		timer = time.AfterFunc(180*time.Millisecond, func() {
+			search(ctx, root, re, func(r report) {
+				if ctx.Err() != nil {
+					return
+				}
+				select {
+				case <-done:
+					return
+				default:
+				}
+				app.QueueUpdateDraw(func() {
+					if g == generation {
+						render(r, re)
+					}
+				})
+			})
+		})
+	})
+	openSelected := func() {
+		if len(current) == 0 {
+			return
+		}
+		item := current[selected]
+		if err := openFile(filepath.Join(root, item.path), item.at); err != nil {
+			status.SetText(err.Error())
+		}
+	}
+	view.SetHighlightedFunc(func(added, removed, remaining []string) {
+		if len(added) > 0 {
+			var i int
+			if _, err := fmt.Sscan(added[0], &i); err == nil && i >= 0 && i < len(current) {
+				selected = i
+			}
+		}
+	})
+	view.SetInputCapture(func(e *tcell.EventKey) *tcell.EventKey {
+		switch e.Key() {
+		case tcell.KeyUp:
+			selectResult(selected - 1)
+			return nil
+		case tcell.KeyDown:
+			selectResult(selected + 1)
+			return nil
+		case tcell.KeyEnter:
+			openSelected()
+			return nil
+		}
+		return e
+	})
+	app.SetInputCapture(func(e *tcell.EventKey) *tcell.EventKey {
+		switch e.Key() {
+		case tcell.KeyEscape, tcell.KeyCtrlC:
+			app.Stop()
+			return nil
+		case tcell.KeyTab:
+			if app.GetFocus() == input {
+				app.SetFocus(view)
+			} else {
+				app.SetFocus(input)
+			}
+			return nil
+		case tcell.KeyEnter:
+			if app.GetFocus() == input {
+				app.SetFocus(view)
+				return nil
+			}
+		}
+		return e
+	})
+	if err := app.SetRoot(layout, true).SetFocus(input).Run(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+	}
+}
