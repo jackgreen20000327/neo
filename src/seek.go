@@ -220,7 +220,8 @@ func search(ctx context.Context, root string, re *regexp.Regexp, publish func(re
 	}()
 	go func() { wg.Wait(); close(output); close(errors) }()
 	r := report{}
-	seen := map[string]bool{}
+	seen := map[string]int{}
+	blocks := 0
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 	dirty := false
@@ -237,15 +238,31 @@ func search(ctx context.Context, root string, re *regexp.Regexp, publish func(re
 				output = nil
 				continue
 			}
-			if len(r.results) >= maxResults {
+			if blocks >= maxResults {
 				r.limited = true
 				cancel()
 				continue
 			}
-			r.results = append(r.results, item)
+			blocks++
 			r.hits += item.hits
-			if !seen[item.path] {
-				seen[item.path] = true
+			if idx, ok := seen[item.path]; ok {
+				group := &r.results[idx]
+				group.hits += item.hits
+				// Copy before appending: published snapshots must stay immutable.
+				lines := append([]line(nil), group.lines...)
+				last := 0
+				if len(lines) > 0 {
+					last = lines[len(lines)-1].number
+				}
+				for _, l := range item.lines {
+					if l.number > last {
+						lines = append(lines, l)
+					}
+				}
+				group.lines = lines
+			} else {
+				seen[item.path] = len(r.results)
+				r.results = append(r.results, item)
 				r.files++
 			}
 			dirty = true
@@ -308,7 +325,7 @@ func main() {
 	status := tview.NewTextView().SetText("Type to search files and contents.")
 	view := tview.NewTextView().SetDynamicColors(true).SetRegions(true).SetScrollable(true).SetWrap(true).SetWordWrap(false)
 	header := tview.NewTextView().SetText("seek  |  " + root)
-	footer := tview.NewTextView().SetText("Tab: results/search  ↑↓: select  Enter: open  Esc: quit")
+	footer := tview.NewTextView().SetText("Tab: results/search  ↑↓: file  Enter: open  Esc: quit")
 	layout := tview.NewFlex().SetDirection(tview.FlexRow).AddItem(header, 1, 0, false).AddItem(input, 1, 0, true).AddItem(status, 1, 0, false).AddItem(view, 0, 1, false).AddItem(footer, 1, 0, false)
 	var cancel context.CancelFunc = func() {}
 	var generation int
@@ -335,11 +352,19 @@ func main() {
 		current = r.results
 		var b strings.Builder
 		for i, item := range current {
-			fmt.Fprintf(&b, "[\"%d\"][lightskyblue::b]%s:%d[-:-:-][\"\"]\n", i, highlight(item.path, re, "[lightskyblue::b]"), item.at)
+			if i > 0 {
+				b.WriteString("[gray]────────────────────────────────────────[-]\n")
+			}
+			fmt.Fprintf(&b, "[\"%d\"][lightskyblue::b]%s[-:-:-]  [gray](%d matches)[-][\"\"]\n", i, highlight(item.path, re, "[lightskyblue::b]"), item.hits)
 			if item.nameOnly {
 				b.WriteString("[gray]  Filename match[-]\n")
 			}
+			last := 0
 			for _, l := range item.lines {
+				if last > 0 && l.number > last+1 {
+					b.WriteString("[gray]       ···[-]\n")
+				}
+				last = l.number
 				marker := " "
 				if l.hit {
 					marker = ">"
