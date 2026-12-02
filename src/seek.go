@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"flag"
 	"fmt"
 	"io"
 	"io/fs"
@@ -282,32 +283,117 @@ func search(ctx context.Context, root string, re *regexp.Regexp, publish func(re
 	send()
 }
 
-func openFile(path string, at int) error {
-	// Use a desktop opener; no shell interpretation of file names.
+// An editor is an executable name or path, not a shell command.
+// Never pass a search result through cmd.exe or a shell.
+func findEditor(explicit string) (string, error) {
+	for _, name := range []string{explicit, os.Getenv("SEEK_EDITOR"), os.Getenv("VISUAL"), os.Getenv("EDITOR")} {
+		if name != "" {
+			if p, err := exec.LookPath(name); err == nil {
+				return p, nil
+			}
+			if explicit != "" {
+				return "", fmt.Errorf("editor not found: %s", name)
+			}
+		}
+	}
+	if p, err := exec.LookPath("nvim"); err == nil {
+		return p, nil
+	}
+	if runtime.GOOS == "windows" {
+		for _, dir := range []string{os.Getenv("LOCALAPPDATA"), os.Getenv("ProgramFiles"), os.Getenv("ProgramFiles(x86)")} {
+			if dir == "" {
+				continue
+			}
+			for _, sub := range []string{"Programs/Microsoft VS Code/Code.exe", "Microsoft VS Code/Code.exe"} {
+				p := filepath.Join(dir, filepath.FromSlash(sub))
+				if st, err := os.Stat(p); err == nil && st.Mode().IsRegular() {
+					return p, nil
+				}
+			}
+		}
+		if p, err := exec.LookPath("Code.exe"); err == nil {
+			return p, nil
+		}
+	}
+	return "", nil
+}
+
+func openFile(app *tview.Application, editor, path string, at int, nameOnly bool) (string, error) {
 	var cmd *exec.Cmd
-	switch runtime.GOOS {
-	case "windows":
-		cmd = exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", path)
-	case "darwin":
-		cmd = exec.Command("open", path)
-	default:
-		cmd = exec.Command("xdg-open", path)
+	terminal := false
+	jumped := false
+	if editor != "" {
+		name := strings.ToLower(filepath.Base(editor))
+		name = strings.TrimSuffix(name, ".exe")
+		switch name {
+		case "nvim", "vim", "vi", "nano":
+			cmd = exec.Command(editor, fmt.Sprintf("+%d", at), "--", path)
+			terminal, jumped = true, true
+		case "code", "code-insiders", "codium":
+			cmd = exec.Command(editor, "--goto", fmt.Sprintf("%s:%d:1", path, at))
+			jumped = true
+		case "notepad++":
+			cmd = exec.Command(editor, fmt.Sprintf("-n%d", at), path)
+			jumped = true
+		case "gvim":
+			cmd = exec.Command(editor, fmt.Sprintf("+%d", at), "--", path)
+			jumped = true
+		default:
+			cmd = exec.Command(editor, path)
+		}
+	} else {
+		switch runtime.GOOS {
+		case "windows":
+			if nameOnly {
+				cmd = exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", path)
+			} else {
+				cmd = exec.Command("notepad.exe", path)
+			}
+		case "darwin":
+			cmd = exec.Command("open", path)
+		default:
+			cmd = exec.Command("xdg-open", path)
+		}
 	}
-	if err := cmd.Start(); err != nil {
-		return err
+	if terminal {
+		var runErr error
+		if !app.Suspend(func() {
+			cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+			runErr = cmd.Run()
+		}) {
+			return "", fmt.Errorf("could not suspend terminal UI")
+		}
+		if runErr != nil {
+			return "", runErr
+		}
+	} else {
+		if err := cmd.Start(); err != nil {
+			return "", err
+		}
+		go func() { _ = cmd.Wait() }()
 	}
-	go func() { _ = cmd.Wait() }()
-	return nil
+	if jumped {
+		return fmt.Sprintf("Open requested: %s:%d", filepath.Base(path), at), nil
+	}
+	return "Open requested (no line jump)", nil
 }
 
 func main() {
+	editorFlag := flag.String("editor", "", "editor executable name or full path")
+	flag.Usage = func() { fmt.Fprintln(os.Stderr, "Usage: seek [-editor executable] [directory]"); flag.PrintDefaults() }
+	flag.Parse()
 	root := "."
-	if len(os.Args) > 2 {
-		fmt.Fprintln(os.Stderr, "Usage: seek [directory]")
+	if flag.NArg() > 1 {
+		flag.Usage()
 		return
 	}
-	if len(os.Args) == 2 {
-		root = os.Args[1]
+	if flag.NArg() == 1 {
+		root = flag.Arg(0)
+	}
+	editor, editorErr := findEditor(*editorFlag)
+	if editorErr != nil {
+		fmt.Fprintln(os.Stderr, editorErr)
+		return
 	}
 	var err error
 	root, err = filepath.Abs(root)
@@ -325,12 +411,14 @@ func main() {
 	status := tview.NewTextView().SetText("Type to search files and contents.")
 	view := tview.NewTextView().SetDynamicColors(true).SetRegions(true).SetScrollable(true).SetWrap(true).SetWordWrap(false)
 	header := tview.NewTextView().SetText("seek  |  " + root)
-	footer := tview.NewTextView().SetText("Tab: results/search  ↑↓: file  Enter: open  Esc: quit")
+	footer := tview.NewTextView().SetText("Down/Enter: results  Tab: switch  Esc: back/quit")
 	layout := tview.NewFlex().SetDirection(tview.FlexRow).AddItem(header, 1, 0, false).AddItem(input, 1, 0, true).AddItem(status, 1, 0, false).AddItem(view, 0, 1, false).AddItem(footer, 1, 0, false)
 	var cancel context.CancelFunc = func() {}
 	var generation int
 	var current []result
 	selected := 0
+	activeLine := 0
+	activeRegion := ""
 	var timer *time.Timer
 	done := make(chan struct{})
 	defer close(done)
@@ -345,8 +433,11 @@ func main() {
 			return
 		}
 		selected = max(0, min(i, len(current)-1))
+		activeLine = current[selected].at
 		id := fmt.Sprint(selected)
+		activeRegion = id
 		view.Highlight(id).ScrollToHighlight()
+		footer.SetText("Up/Down: file  Left/Right: match  Enter: open  Esc: search")
 	}
 	render := func(r report, re *regexp.Regexp) {
 		current = r.results
@@ -369,14 +460,27 @@ func main() {
 				if l.hit {
 					marker = ">"
 				}
-				fmt.Fprintf(&b, "[gray]%s %5d[-]  %s\n", marker, l.number, highlight(l.text, re, "[-:-:-]"))
+				if l.hit {
+					fmt.Fprintf(&b, "[\"%d:%d\"]", i, l.number)
+				}
+				fmt.Fprintf(&b, "[gray]%s %5d[-]", marker, l.number)
+				if l.hit {
+					b.WriteString("[\"\"]")
+				}
+				fmt.Fprintf(&b, "  %s\n", highlight(l.text, re, "[-:-:-]"))
 			}
 			b.WriteString("\n")
 		}
 		view.SetText(b.String())
 		if len(current) > 0 {
 			selected = min(selected, len(current)-1)
-			view.Highlight(fmt.Sprint(selected))
+			if activeLine == 0 {
+				activeLine = current[selected].at
+			}
+			if activeRegion == "" {
+				activeRegion = fmt.Sprint(selected)
+			}
+			view.Highlight(activeRegion)
 		}
 		suffix := ""
 		if r.limited {
@@ -393,6 +497,8 @@ func main() {
 		g := generation
 		current = nil
 		selected = 0
+		activeLine = 0
+		activeRegion = ""
 		view.Clear().ScrollToBeginning()
 		view.Highlight()
 		if strings.TrimSpace(q) == "" {
@@ -426,47 +532,123 @@ func main() {
 			return
 		}
 		item := current[selected]
-		if err := openFile(filepath.Join(root, item.path), item.at); err != nil {
+		at := activeLine
+		if at == 0 {
+			at = item.at
+		}
+		message, err := openFile(app, editor, filepath.Join(root, item.path), at, item.nameOnly)
+		if err != nil {
 			status.SetText(err.Error())
+		} else {
+			status.SetText(message)
 		}
 	}
 	view.SetHighlightedFunc(func(added, removed, remaining []string) {
-		if len(added) > 0 {
-			var i int
-			if _, err := fmt.Sscan(added[0], &i); err == nil && i >= 0 && i < len(current) {
-				selected = i
+		if len(added) == 0 {
+			return
+		}
+		var i, n int
+		count, _ := fmt.Sscanf(added[0], "%d:%d", &i, &n)
+		if count >= 1 && i >= 0 && i < len(current) {
+			selected = i
+			activeRegion = added[0]
+			activeLine = current[i].at
+			if count == 2 {
+				activeLine = n
 			}
 		}
 	})
-	view.SetInputCapture(func(e *tcell.EventKey) *tcell.EventKey {
-		switch e.Key() {
-		case tcell.KeyUp:
-			selectResult(selected - 1)
-			return nil
-		case tcell.KeyDown:
-			selectResult(selected + 1)
-			return nil
-		case tcell.KeyEnter:
-			openSelected()
-			return nil
+	focusSearch := func() {
+		app.SetFocus(input)
+		footer.SetText("Down/Enter: results  Tab: switch  Esc: back/quit")
+	}
+	focusResults := func() {
+		app.SetFocus(view)
+		if len(current) > 0 {
+			selectResult(selected)
 		}
-		return e
-	})
+		footer.SetText("Up/Down: file  Left/Right: match  Enter: open  Esc: search")
+	}
+	moveMatch := func(direction int) {
+		if len(current) == 0 {
+			return
+		}
+		item := current[selected]
+		next := 0
+		for _, l := range item.lines {
+			if !l.hit {
+				continue
+			}
+			if direction > 0 && l.number > activeLine {
+				next = l.number
+				break
+			}
+			if direction < 0 && l.number < activeLine {
+				next = l.number
+			}
+		}
+		if next != 0 {
+			activeLine = next
+			activeRegion = fmt.Sprintf("%d:%d", selected, next)
+			view.Highlight(activeRegion).ScrollToHighlight()
+		}
+	}
 	app.SetInputCapture(func(e *tcell.EventKey) *tcell.EventKey {
+		inSearch := app.GetFocus() == input
 		switch e.Key() {
-		case tcell.KeyEscape, tcell.KeyCtrlC:
+		case tcell.KeyCtrlC:
 			app.Stop()
 			return nil
-		case tcell.KeyTab:
-			if app.GetFocus() == input {
-				app.SetFocus(view)
+		case tcell.KeyEscape:
+			if inSearch {
+				app.Stop()
 			} else {
-				app.SetFocus(input)
+				focusSearch()
 			}
 			return nil
+		case tcell.KeyTab, tcell.KeyBacktab:
+			if inSearch {
+				focusResults()
+			} else {
+				focusSearch()
+			}
+			return nil
+		case tcell.KeyDown:
+			if inSearch {
+				focusResults()
+			} else {
+				selectResult(selected + 1)
+			}
+			return nil
+		case tcell.KeyUp:
+			if !inSearch {
+				if selected == 0 {
+					focusSearch()
+				} else {
+					selectResult(selected - 1)
+				}
+				return nil
+			}
 		case tcell.KeyEnter:
-			if app.GetFocus() == input {
-				app.SetFocus(view)
+			if inSearch {
+				focusResults()
+			} else {
+				openSelected()
+			}
+			return nil
+		case tcell.KeyLeft:
+			if !inSearch {
+				moveMatch(-1)
+				return nil
+			}
+		case tcell.KeyRight:
+			if !inSearch {
+				moveMatch(1)
+				return nil
+			}
+		case tcell.KeyRune:
+			if !inSearch && e.Rune() == '/' {
+				focusSearch()
 				return nil
 			}
 		}
